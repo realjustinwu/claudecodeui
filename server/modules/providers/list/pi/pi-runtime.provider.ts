@@ -1,41 +1,60 @@
 import type { ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 
+import type { AnyRecord } from '@/shared/types.js';
 import crossSpawn from 'cross-spawn';
 
 import {
   appendFilesInputTag,
   appendImagesInputTag,
-  normalizeAttachmentDescriptors,
+  parseFilesInputTag,
+  parseImagesInputTag,
 } from '@/shared/image-attachments.js';
 import { notifyRunFailed, notifyRunStopped } from '@/modules/notifications/index.js';
-import type { NormalizedMessage, ProviderRuntimeContext, ProviderRuntimeWriter, SideQuestionOutcome, SideQuestionRequest, SideQuestionSink } from '@/shared/types.js';
-import { AppError, createCompleteMessage, createNormalizedMessage, flattenPromptForWindowsShell, readObjectRecord } from '@/shared/utils.js';
+import { PiRpcClient } from '@/modules/providers/list/pi/pi-rpc.client.js';
+import type { PiRpcExit, PiRpcRecord } from '@/modules/providers/list/pi/pi-rpc.client.js';
+import type {
+  NormalizedMessage,
+  ProviderRuntimeContext,
+  ProviderRuntimeWriter,
+  SideQuestionOutcome,
+  SideQuestionRequest,
+  SideQuestionSink,
+} from '@/shared/types.js';
+import {
+  AppError,
+  createCompleteMessage,
+  createNormalizedMessage,
+  flattenPromptForWindowsShell,
+  readObjectRecord,
+} from '@/shared/utils.js';
 
 // cross-spawn resolves .cmd shims/PATHEXT on Windows and delegates to
-// child_process.spawn everywhere else.
+// child_process.spawn everywhere else. Main runs go through `PiRpcClient`;
+// this spawn is what a side question's one-shot fork still uses.
 const spawnFunction = crossSpawn;
 
-/** Handle registered in the process table, carrying the run's session key. */
+/** Handle registered in the process table by a side-question fork. */
 type PiProcessHandle = ChildProcess & { sessionId?: string; aborted?: boolean };
 
 /**
- * Process-table entry for the window before the child exists (the resume model
- * is still resolving). It only carries the `aborted` flag: an abort that lands
- * there flags and removes it, and the spawn path checks the flag afterwards —
- * without it, `abort` would report "not running" and the run would go on to
- * spawn pi after the gateway had already closed it.
+ * How long an aborted run gets to report `agent_settled` before its child is
+ * signalled. An abort normally settles within milliseconds; the grace exists
+ * for a tool that is slow to stop, and a run that has to be terminated is
+ * reported as one that failed to stop.
  */
-function createPendingEntry(): PiProcessHandle {
-  return Object.assign({} as ChildProcess, { aborted: false });
-}
+const ABORT_SETTLE_GRACE_MS = 8_000;
+
+/** The extension UI methods that block the agent until a response arrives. */
+const DIALOG_METHODS = new Set(['select', 'confirm', 'input', 'editor']);
 
 /**
  * Options the pi runtime reads from one run call.
  *
  * `permissionMode` and `effort` are deliberately absent: pi has no permission
- * system and no reasoning-effort lever (see the pi capabilities), so neither
- * option maps to any CLI flag or env var.
+ * prompt and no reasoning-effort option that maps onto a run, so neither can
+ * be forwarded. (A thinking level exists, but nothing sends it yet.)
  */
 type PiRunOptions = {
   sessionId?: string | null;
@@ -47,7 +66,7 @@ type PiRunOptions = {
   files?: unknown;
 };
 
-/** Cumulative per-run usage counters pi attaches to every JSON event. */
+/** Cumulative per-run usage counters pi attaches to its streaming events. */
 type PiUsageCounters = {
   input?: number;
   output?: number;
@@ -56,68 +75,79 @@ type PiUsageCounters = {
   cost?: { total?: number };
 };
 
-/** Mutable per-run state bag threaded through `processPiOutputLine`. */
-type PiOutputContext = {
-  ws: ProviderRuntimeWriter;
-  sessionId?: string | null;
-  getCapturedSessionId(): string | null;
-  registerSession(nextSessionId: string): void;
-  setUsage(usage: PiUsageCounters): void;
-  normalizeMessage(raw: unknown, sessionId: string | null): NormalizedMessage[];
+/**
+ * Mutable state of one live run, shared between the run function and the
+ * abort and steer entry points. Registered in the run table before the resume
+ * model resolves, so an abort that lands in that window is not reported as
+ * "not running" and cannot be followed by a spawn the caller never wanted.
+ */
+type PiRunState = {
+  aborted: boolean;
+  client: PiRpcClient | null;
+  abortTimer: NodeJS.Timeout | null;
+  /** True once pi accepted the run's prompt, and false again once it settled. */
+  turnOpen: boolean;
+  /**
+   * The gateway's ids for the messages steered into this turn, in the order
+   * pi reads them. Each user echo after the turn's own prompt is one of them.
+   */
+  steeredMessageIds: string[];
 };
 
-const activePiProcesses = new Map<string, PiProcessHandle>();
+/** What the record handler needs from the run it belongs to. */
+type PiRecordContext = {
+  ws: ProviderRuntimeWriter;
+  /** The app session id the caller supplied, when it supplied one. */
+  sessionId: string | null;
+  getCapturedSessionId(): string | null;
+  setUsage(usage: PiUsageCounters): void;
+  normalizeMessage(raw: unknown, sessionId: string | null): NormalizedMessage[];
+  respond(response: Record<string, unknown>): void;
+  /** A user message pi has just read into the conversation, after the prompt. */
+  onUserEcho(message: Record<string, unknown>): void;
+  markSettled(): void;
+};
+
+const activeRuns = new Map<string, PiRunState>();
 
 /**
- * Builds the `pi -p --mode json` argument vector for one run.
+ * The finishing promise of the latest run started per session key.
  *
- * Verified against pi 0.85.1:
- * - the prompt is the final positional argument, preceded by `--` so a prompt
- *   that begins with `-` is never parsed as an option (pi treats everything
- *   after `--` as positional messages);
- * - `--session` resumes a provider session with its full uuid (resumed runs
- *   keep the same session id and append to the same session file);
+ * Runs on one session take turns. `interruptActiveRun` aborts a run and
+ * prompts again in the same breath, so the next `run` call can arrive while
+ * the aborted child is still settling; two pi processes appending to one
+ * session file would interleave their entries, so the newcomer waits.
+ */
+const sessionTurns = new Map<string, Promise<void>>();
+
+/**
+ * Builds the `pi --mode rpc` argument vector for one run.
+ *
+ * Verified against pi 1.5:
+ * - `--mode rpc` keeps the process alive and reads commands from stdin;
+ * - `--session` resumes a provider session by its full uuid, and pi refuses
+ *   a session that belongs to another working directory;
  * - `--model` accepts a bare model id or a `provider/model` pair;
  * - there is no `--dir`/`--cwd` flag — the working directory is the spawn
  *   `cwd` option.
  *
- * Exported for tests only.
+ * Exported for the runtime tests only.
  */
 export function buildPiArgs({
   providerSessionId,
   model,
-  prompt,
 }: {
   providerSessionId?: string | null;
   model?: string | null;
-  prompt?: string | null;
 }): string[] {
-  const args = ['-p', '--mode', 'json'];
+  const args = ['--mode', 'rpc'];
   if (providerSessionId) {
     args.push('--session', providerSessionId);
   }
   if (model) {
     args.push('--model', model);
   }
-  if (prompt && prompt.trim()) {
-    args.push('--', flattenPromptForWindowsShell(prompt));
-  }
   return args;
-}
-
-/**
- * Reads the provider-native session id out of one parsed stdout event.
- *
- * Only the `session` header carries an id; the streaming events reference
- * messages and tool calls, never the session.
- */
-function readPiSessionId(event: unknown): string | null {
-  if (!event || typeof event !== 'object') {
-    return null;
-  }
-
-  const candidate = event as { type?: unknown; id?: unknown };
-  return candidate.type === 'session' && typeof candidate.id === 'string' ? candidate.id : null;
 }
 
 /**
@@ -160,345 +190,563 @@ function readPiTokenBudget(usage: PiUsageCounters | null): {
 }
 
 /**
- * Parses one stdout line from `pi -p --mode json` and forwards what it yields.
+ * Reads the usage counters off one session event.
  *
- * Exported for tests only; the runtime passes a ctx bag because the mutable
- * state (captured session id, last usage) lives in the run closure.
- *
- * - Unparseable lines (pi's own warnings mixed into stdout) stream through as
- *   deltas rather than killing the run.
- * - The `session` header registers the provider-native id (contract: new
- *   provider sessions announce `session_created` once, and the writer learns
- *   the id before any content event).
- * - Every event's top-level `usage` is cumulative, so the last one seen wins.
- * - Event-to-message mapping is `context.normalizeMessage`; the runtime never
- *   interprets event contents itself.
+ * pi 0.85.x carried usage at the top level; pi 1.4 nests it inside the
+ * `message` record (e.g. on `turn_end`). Read both so the run's final
+ * accounting still reaches the token-budget status frame.
  */
-export function processPiOutputLine(line: string, ctx: PiOutputContext): void {
-  if (!line || !line.trim()) {
+function readEventUsage(record: PiRpcRecord): PiUsageCounters | null {
+  const direct = record.usage;
+  if (direct && typeof direct === 'object') {
+    return direct as PiUsageCounters;
+  }
+  const nested = readObjectRecord(readObjectRecord(record.message)?.usage);
+  return nested ? nested as unknown as PiUsageCounters : null;
+}
+
+/** The text of a pi user message, whose content is a string or text blocks. */
+function readUserMessageText(message: Record<string, unknown>): string {
+  const content = message.content;
+  if (typeof content === 'string') {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return '';
+  }
+  return content
+    .map((block) => (readObjectRecord(block)?.type === 'text' && typeof block.text === 'string' ? block.text : ''))
+    .join('');
+}
+
+/**
+ * Handles one record `pi --mode rpc` wrote to stdout that is not the answer
+ * to a command the run is waiting on: a session event, an extension UI
+ * request, a late or unmatched response, or a line that is not JSON.
+ *
+ * Exported for the runtime tests only; the run passes a ctx bag because the
+ * mutable state (captured session id, last usage) lives in the run closure.
+ *
+ * - Session events are mapped by `context.normalizeMessage`; the runtime
+ *   never interprets their contents itself. The latest usage wins, as the
+ *   run's final accounting.
+ * - A user message pi reads into the conversation is handed to
+ *   `onUserEcho`, which decides whether it is the turn's own prompt or a
+ *   steered message the transcript has not seen yet.
+ * - `agent_settled` is what the run waits on. `agent_end` only closes one
+ *   low-level run: retries, compaction recovery and queued messages can still
+ *   follow it.
+ * - An extension dialog (`select`/`confirm`/`input`/`editor`) blocks the
+ *   agent until it is answered, and nothing in this app can answer it yet, so
+ *   it is cancelled at once — the extension gets `undefined`/`false`, its
+ *   fail-closed path — and the user is told why. Without this a run that
+ *   reaches such a dialog would hang until aborted. Fire-and-forget UI
+ *   records (`notify`, `setWidget`, ...) need no answer and are ignored.
+ * - A `response` nobody awaits is either pi rejecting a malformed command or
+ *   a late answer to a request that already timed out; only the rejection is
+ *   worth a row.
+ * - A non-JSON line is dropped. Stdout is reserved for protocol records; the
+ *   usual source is an extension logging with `console.log`, and forwarding
+ *   it into the transcript would pass a stray log line off as model output.
+ */
+export function handlePiRecord(record: PiRpcRecord, ctx: PiRecordContext): void {
+  const sessionId = ctx.getCapturedSessionId() || ctx.sessionId || null;
+
+  if (record.type === 'unparseable') {
+    console.warn('[Pi] Ignored a non-protocol line on stdout:', String(record.line).slice(0, 200));
     return;
   }
 
-  let event: unknown;
-  try {
-    event = JSON.parse(line);
-  } catch {
-    ctx.ws.send(createNormalizedMessage({
-      kind: 'stream_delta',
-      content: line,
-      sessionId: ctx.getCapturedSessionId() || ctx.sessionId || null,
-      provider: 'pi',
-    }));
+  if (record.type === 'response') {
+    if (record.success === false) {
+      ctx.ws.send(createNormalizedMessage({
+        kind: 'error',
+        content: `pi: ${typeof record.error === 'string' ? record.error : 'unanswered command failed'}`,
+        sessionId,
+        provider: 'pi',
+      }));
+    }
     return;
   }
 
-  try {
-    const nextSessionId = readPiSessionId(event);
-    if (nextSessionId) {
-      ctx.registerSession(nextSessionId);
+  if (record.type === 'extension_ui_request') {
+    const method = typeof record.method === 'string' ? record.method : '';
+    if (!DIALOG_METHODS.has(method) || typeof record.id !== 'string') {
+      return;
     }
-    if (event && typeof event === 'object') {
-      // pi 0.85.x carried usage at the top level; pi 1.4 nests it inside the
-      // `message` record (e.g. on `turn_end`). Read both so the run's final
-      // accounting still reaches the token-budget status frame.
-      const rawUsage = 'usage' in event
-        ? (event as { usage?: unknown }).usage
-        : readObjectRecord(readObjectRecord((event as { message?: unknown }).message)?.usage);
-      if (rawUsage && typeof rawUsage === 'object') {
-        ctx.setUsage(rawUsage as PiUsageCounters);
-      }
-    }
-    const normalized = ctx.normalizeMessage(event, ctx.getCapturedSessionId() || ctx.sessionId || null);
-    for (const msg of normalized) {
-      ctx.ws.send(msg);
-    }
-  } catch (error) {
-    const errorContent = error instanceof Error ? error.message : String(error);
-    console.error('[Pi] Failed to process JSON output:', errorContent);
+    ctx.respond({ type: 'extension_ui_response', id: record.id, cancelled: true });
+    const title = typeof record.title === 'string' ? `: "${record.title}"` : '';
     ctx.ws.send(createNormalizedMessage({
       kind: 'error',
-      content: errorContent,
-      sessionId: ctx.getCapturedSessionId() || ctx.sessionId || null,
+      content: `A pi extension asked for input (${method}${title}). The request was cancelled: interactive extension dialogs are not supported here yet.`,
+      sessionId,
       provider: 'pi',
     }));
+    return;
+  }
+
+  const usage = readEventUsage(record);
+  if (usage) {
+    ctx.setUsage(usage);
+  }
+
+  if (record.type === 'message_end') {
+    const message = readObjectRecord(record.message);
+    if (message?.role === 'user') {
+      ctx.onUserEcho(message);
+    }
+  }
+
+  for (const message of ctx.normalizeMessage(record, sessionId)) {
+    ctx.ws.send(message);
+  }
+
+  if (record.type === 'agent_settled') {
+    ctx.markSettled();
   }
 }
 
-async function spawnPi(
+/** Reads one field out of an `AppError`'s details, when it is there. */
+function readErrorDetail(error: unknown, key: string): unknown {
+  if (!(error instanceof AppError) || !error.details || typeof error.details !== 'object') {
+    return undefined;
+  }
+  return (error.details as Record<string, unknown>)[key];
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function runPiSession(
   command: string,
   options: PiRunOptions = {},
   ws: ProviderRuntimeWriter,
   context: ProviderRuntimeContext,
 ): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const {
-      sessionId,
-      projectPath,
-      cwd,
-      model,
-      sessionSummary,
-      images,
-      files,
-    } = options;
-    // Callers pass the stable app session id; the CLI resumes with the
-    // provider-native id recorded on the session row.
-    const providerSessionId = context.resolveProviderSessionId(sessionId);
-    const workingDir = cwd || projectPath || process.cwd();
-    // Process-map key: the app session id when the caller supplied one, so
-    // abort-by-app-id always works.
-    const processKey = sessionId || Date.now().toString();
-    let capturedSessionId = providerSessionId;
-    let sessionCreatedSent = false;
-    let lastUsage: PiUsageCounters | null = null;
-    let stdoutLineBuffer = '';
-    let terminalNotificationSent = false;
-    let piProcess: PiProcessHandle | null = null;
-    // Unified lifecycle contract: exactly one terminal `complete` per run
-    // (close and error handlers can both fire for spawn failures).
-    let completeSent = false;
-    // Decoders span chunk boundaries: stdout/stderr arrive in arbitrary Buffer
-    // chunks and a multi-byte character can straddle two of them, which a
-    // chunk-local `toString()` would render as U+FFFD.
-    const stdoutDecoder = new StringDecoder('utf8');
-    const stderrDecoder = new StringDecoder('utf8');
+  const {
+    sessionId,
+    projectPath,
+    cwd,
+    model,
+    sessionSummary,
+    images,
+    files,
+  } = options;
+  // Callers pass the stable app session id; the CLI resumes with the
+  // provider-native id recorded on the session row.
+  const providerSessionId = context.resolveProviderSessionId(sessionId);
+  const workingDir = cwd || projectPath || process.cwd();
+  // Run-table key: the app session id when the caller supplied one, so
+  // abort-by-app-id always works.
+  const runKey = sessionId || `pi-${Date.now()}`;
 
-    // Registered before the resume model resolves so abort can reach the run
-    // in that window (see createPendingEntry).
-    const pendingEntry = createPendingEntry();
-    activePiProcesses.set(processKey, pendingEntry);
+  let capturedSessionId: string | null = providerSessionId;
+  let sessionCreatedSent = false;
+  let lastUsage: PiUsageCounters | null = null;
+  let sawAgentSettled = false;
+  let exitInfo: PiRpcExit | null = null;
+  let userEchoes = 0;
+  // Unified lifecycle contract: exactly one terminal `complete` per run,
+  // and none for an aborted run (the gateway sends that one).
+  let completeSent = false;
+  let notificationSent = false;
 
-    const notifyTerminalState = ({ code = null, error = null }: { code?: number | null; error?: string | null } = {}): void => {
-      if (terminalNotificationSent) {
-        return;
-      }
+  // The flags set from callbacks are read through accessors: TypeScript's
+  // control-flow analysis does not follow assignments made inside callbacks
+  // and would otherwise narrow each variable to its initial value.
+  const hasSettled = (): boolean => sawAgentSettled;
+  const readExit = (): PiRpcExit | null => exitInfo;
 
-      terminalNotificationSent = true;
-      // Notifications are app-facing, so they carry the app session id.
-      const finalSessionId = sessionId || capturedSessionId || processKey;
-      if (code === 0 && !error) {
-        notifyRunStopped({
-          userId: ws?.userId || null,
-          provider: 'pi',
-          sessionId: finalSessionId,
-          sessionName: sessionSummary,
-          stopReason: 'completed',
-        });
-        return;
-      }
+  const state: PiRunState = {
+    aborted: false,
+    client: null,
+    abortTimer: null,
+    turnOpen: false,
+    steeredMessageIds: [],
+  };
+  let resolveSettled!: () => void;
+  const settled = new Promise<void>((resolve) => {
+    resolveSettled = resolve;
+  });
 
-      notifyRunFailed({
-        userId: ws?.userId || null,
+  const reportedSessionId = (): string => sessionId || capturedSessionId || runKey;
+  const contentSessionId = (): string | null => capturedSessionId || sessionId || null;
+
+  const registerSession = (nextSessionId: string): void => {
+    if (!nextSessionId || capturedSessionId === nextSessionId) {
+      return;
+    }
+
+    capturedSessionId = nextSessionId;
+    // Legacy/direct callers without an app session id can abort by the
+    // provider-native id once it is known.
+    if (!sessionId) {
+      activeRuns.set(capturedSessionId, state);
+    }
+    if (ws.setSessionId) {
+      ws.setSessionId(capturedSessionId);
+    }
+
+    // Contract: a brand-new provider session announces `session_created`
+    // once, and the writer learns the id before any content event.
+    if (!providerSessionId && !sessionCreatedSent) {
+      sessionCreatedSent = true;
+      ws.send(createNormalizedMessage({
+        kind: 'session_created',
+        newSessionId: capturedSessionId,
+        sessionId: capturedSessionId,
         provider: 'pi',
-        sessionId: finalSessionId,
-        sessionName: sessionSummary,
-        error: error || `Pi CLI exited with code ${code}`,
-      });
-    };
+      }));
+    }
+  };
 
-    const registerSession = (nextSessionId: string): void => {
-      if (!nextSessionId || capturedSessionId === nextSessionId) {
-        return;
-      }
+  const sendComplete = (exitCode: number | null): void => {
+    if (completeSent) {
+      return;
+    }
+    completeSent = true;
+    ws.send(createCompleteMessage({
+      provider: 'pi',
+      sessionId: reportedSessionId(),
+      actualSessionId: capturedSessionId || null,
+      exitCode,
+    }));
+  };
 
-      capturedSessionId = nextSessionId;
-      // Legacy/direct callers without an app session id re-key the process
-      // under the provider-native id once it is known.
-      if (!sessionId && processKey !== capturedSessionId && piProcess) {
-        activePiProcesses.delete(processKey);
-        activePiProcesses.set(capturedSessionId, piProcess);
-      }
-      if (piProcess) {
-        piProcess.sessionId = capturedSessionId;
-      }
+  const notifyStopped = (): void => {
+    if (notificationSent) {
+      return;
+    }
+    notificationSent = true;
+    notifyRunStopped({
+      userId: ws?.userId || null,
+      provider: 'pi',
+      sessionId: reportedSessionId(),
+      sessionName: sessionSummary,
+      stopReason: 'completed',
+    });
+  };
 
-      if (ws.setSessionId && typeof ws.setSessionId === 'function') {
-        ws.setSessionId(capturedSessionId);
-      }
+  const notifyFailed = (error: string): void => {
+    if (notificationSent) {
+      return;
+    }
+    notificationSent = true;
+    notifyRunFailed({
+      userId: ws?.userId || null,
+      provider: 'pi',
+      sessionId: reportedSessionId(),
+      sessionName: sessionSummary,
+      error,
+    });
+  };
 
-      if (!providerSessionId && !sessionCreatedSent) {
-        sessionCreatedSent = true;
-        ws.send(createNormalizedMessage({
-          kind: 'session_created',
-          newSessionId: capturedSessionId,
-          sessionId: capturedSessionId,
-          provider: 'pi',
-        }));
-      }
-    };
+  /**
+   * A user message pi has just appended to the conversation. The first is
+   * always the turn's own prompt, which the composer already shows and which
+   * is therefore never echoed. Every later one is a message steered into the
+   * turn: it goes out as a user row under the id the gateway steered it by,
+   * which is how every attached tab learns it was read and the sender's
+   * pending card is settled.
+   */
+  const onUserEcho = (message: Record<string, unknown>): void => {
+    userEchoes += 1;
+    if (userEchoes === 1) {
+      return;
+    }
 
-    const processCtx: PiOutputContext = {
+    const parsedImages = parseImagesInputTag(readUserMessageText(message));
+    const parsedFiles = parseFilesInputTag(parsedImages.text);
+    ws.send(createNormalizedMessage({
+      id: state.steeredMessageIds.shift(),
+      kind: 'text',
+      role: 'user',
+      content: parsedFiles.text,
+      images: parsedImages.attachments.length > 0 ? parsedImages.attachments : undefined,
+      files: parsedFiles.attachments.length > 0 ? parsedFiles.attachments : undefined,
+      sessionId: contentSessionId(),
+      timestamp: typeof message.timestamp === 'number' ? new Date(message.timestamp).toISOString() : undefined,
+      provider: 'pi',
+    }));
+  };
+
+  // Registered before the resume model resolves so abort and steer can find
+  // the run in that window and answer for it (see PiRunState).
+  activeRuns.set(runKey, state);
+
+  const previousTurn = sessionTurns.get(runKey) ?? Promise.resolve();
+  let endTurn!: () => void;
+  const turn = new Promise<void>((resolve) => {
+    endTurn = resolve;
+  });
+  sessionTurns.set(runKey, turn);
+  void turn.then(() => {
+    if (sessionTurns.get(runKey) === turn) {
+      sessionTurns.delete(runKey);
+    }
+  });
+
+  try {
+    const resolvedModel = await context.resolveResumeModel(sessionId ?? undefined, model);
+    // Aborted while the model was still resolving: the gateway already sent
+    // this run's terminal complete on the abort path, so spawn nothing and
+    // stay silent.
+    if (state.aborted) {
+      return;
+    }
+    await previousTurn;
+    if (state.aborted) {
+      return;
+    }
+
+    // Attachment paths ride along as <images_input>/<files_input> blocks
+    // appended to the prompt; the session history reader strips the tags
+    // back out. Unlike the print-mode argv, the prompt travels as one JSON
+    // record, so its line breaks survive on every platform.
+    const prompt = appendFilesInputTag(
+      appendImagesInputTag(command?.trim() || '', images),
+      files,
+    ).trim();
+
+    const client = new PiRpcClient(buildPiArgs({ providerSessionId, model: resolvedModel }), {
+      cwd: workingDir,
+      env: process.env,
+    });
+    state.client = client;
+    client.onRecord = (record) => handlePiRecord(record, {
       ws,
-      sessionId,
+      sessionId: sessionId ?? null,
       getCapturedSessionId: () => capturedSessionId,
-      registerSession,
-      setUsage: (usage: PiUsageCounters) => {
+      setUsage: (usage) => {
         lastUsage = usage;
       },
-      normalizeMessage: (raw: unknown, normalizedSessionId: string | null) => context.normalizeMessage(raw, normalizedSessionId),
-    };
+      normalizeMessage: (raw, normalizedSessionId) => context.normalizeMessage(raw, normalizedSessionId),
+      respond: (response) => client.respond(response),
+      onUserEcho,
+      markSettled: () => {
+        sawAgentSettled = true;
+        // No turn can take a steer any more: one accepted now would sit in
+        // pi's queue and be lost when the child shuts down.
+        state.turnOpen = false;
+        resolveSettled();
+      },
+    });
+    // A child that exits before `agent_settled` — a crash, a CLI error, a
+    // forced kill — must still release the run. Whether that is a failure is
+    // decided once the run has settled.
+    void client.exited.then((exit) => {
+      exitInfo = exit;
+      state.turnOpen = false;
+      resolveSettled();
+    });
 
-    void context.resolveResumeModel(sessionId ?? undefined, model).then(async (resolvedModel) => {
-      // Aborted while the model was still resolving: the gateway already sent
-      // this run's terminal complete on the abort path, so spawn nothing and
-      // stay silent.
-      if (pendingEntry.aborted) {
-        resolve();
+    // `get_state` names the session before anything streams, for a resumed
+    // session as much as a fresh one: pi mints the id when it opens the
+    // session, not when the first message is written. RPC mode has no
+    // session header to read it from.
+    const sessionState = await client.request('get_state');
+    if (sessionState && typeof sessionState === 'object' && 'sessionId' in sessionState && typeof sessionState.sessionId === 'string' && sessionState.sessionId) {
+      registerSession(sessionState.sessionId);
+    }
+    if (state.aborted) {
+      return;
+    }
+
+    if (prompt) {
+      const accepted = await client.request<{ disposition?: unknown }>('prompt', { message: prompt });
+      // `handled` means an extension command consumed the prompt: no run
+      // started, so no `agent_settled` will ever come, and no turn can take
+      // a steer.
+      state.turnOpen = Boolean(accepted) && accepted?.disposition !== 'handled';
+      if (state.turnOpen) {
+        await settled;
+      }
+    }
+
+    const tokenBudget = readPiTokenBudget(lastUsage);
+    if (tokenBudget) {
+      ws.send(createNormalizedMessage({
+        kind: 'status',
+        text: 'token_budget',
+        tokenBudget,
+        sessionId: reportedSessionId(),
+        provider: 'pi',
+      }));
+    }
+
+    if (state.aborted) {
+      // The gateway sent this run's terminal complete at abort time and
+      // sent no failure notification; an abort the user asked for is not a
+      // failure. Only a child that had to be terminated is reported, so the
+      // log shows the abort did not work as intended.
+      if (hasSettled()) {
         return;
       }
+      throw new AppError('pi did not report agent_settled after abort and was terminated.', {
+        code: 'PI_ABORT_FORCED',
+        details: { exit: readExit() },
+      });
+    }
 
-      const args = buildPiArgs({ providerSessionId, model: resolvedModel });
-      const hasAttachments =
-        normalizeAttachmentDescriptors(images).length > 0
-        || normalizeAttachmentDescriptors(files).length > 0;
-      if ((command && command.trim()) || hasAttachments) {
-        // Attachment paths ride along as <images_input>/<files_input> blocks
-        // appended to the prompt; the session history reader strips the tags
-        // back out. pi is a .cmd shim on Windows, so the whole argument must
-        // be newline-free or cmd.exe silently truncates it. The leading `--`
-        // keeps a prompt that starts with `-` positional.
-        const promptWithAttachments = appendFilesInputTag(
-          appendImagesInputTag(command?.trim() || '', images),
-          files,
-        );
-        args.push('--', flattenPromptForWindowsShell(promptWithAttachments));
+    const exit = readExit();
+    if (exit && !hasSettled()) {
+      throw new AppError(
+        `pi exited (code ${exit.code ?? 'null'}, signal ${exit.signal ?? 'null'}) before the run finished.${client.stderrTail.trim() ? ` Last stderr line: ${client.stderrTail.trim().split('\n').pop()}` : ''}`,
+        { code: 'PI_RPC_CLOSED', details: { exitCode: exit.code } },
+      );
+    }
+
+    sendComplete(0);
+    notifyStopped();
+  } catch (error) {
+    if (state.aborted) {
+      // An abort's consequences land here too: a command that was still
+      // pending when the aborted child exited rejects with PI_RPC_CLOSED.
+      // That is not a run failure, and the gateway already sent this run's
+      // complete, so nothing is sent or notified. Only a child that was
+      // started and then left without reporting agent_settled is passed up,
+      // for the log: that is an abort that did not work as intended. A run
+      // aborted before or without a child settles silently whatever else was
+      // in flight, a failing model lookup included.
+      if (!state.client || hasSettled()) {
+        return;
       }
+      throw error instanceof Error ? error : new Error(String(error));
+    }
 
-      piProcess = spawnFunction('pi', args, {
-        cwd: workingDir,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        // pi has no permission levers, so unlike opencode there is no env
-        // override to merge here — the user's own pi config governs.
-        env: { ...process.env },
-      }) as PiProcessHandle;
+    const notInstalled = readErrorDetail(error, 'spawnCode') === 'ENOENT'
+      && !(await context.isProviderInstalled());
+    if (notInstalled) {
+      const message = 'Pi CLI is not installed. Install it from https://pi.dev/';
+      ws.send(createNormalizedMessage({ kind: 'error', content: message, sessionId: reportedSessionId(), provider: 'pi' }));
+      sendComplete(1);
+      notifyFailed(message);
+      throw new AppError(message, { code: 'PROVIDER_NOT_INSTALLED' });
+    }
 
-      activePiProcesses.set(processKey, piProcess);
-      piProcess.sessionId = processKey;
-      piProcess.stdin?.end();
+    const errorContent = describeError(error);
+    console.error('[Pi] Run failed:', errorContent);
+    ws.send(createNormalizedMessage({ kind: 'error', content: errorContent, sessionId: reportedSessionId(), provider: 'pi' }));
+    const exitCode = readErrorDetail(error, 'exitCode');
+    sendComplete(typeof exitCode === 'number' ? exitCode : 1);
+    notifyFailed(errorContent);
+    throw error;
+  } finally {
+    if (state.abortTimer) {
+      clearTimeout(state.abortTimer);
+    }
+    const client = state.client;
+    if (client) {
+      // Bounded by the client: stdin EOF, then SIGTERM, then SIGKILL. Awaiting
+      // it is what keeps the next run on this session from overlapping this
+      // one's child (see sessionTurns).
+      await client.end();
+    }
+    if (activeRuns.get(runKey) === state) {
+      activeRuns.delete(runKey);
+    }
+    if (capturedSessionId && activeRuns.get(capturedSessionId) === state) {
+      activeRuns.delete(capturedSessionId);
+    }
+    endTurn();
+  }
+}
 
-      piProcess.stdout?.on('data', (data: Buffer) => {
-        stdoutLineBuffer += stdoutDecoder.write(data);
-        const completeLines = stdoutLineBuffer.split(/\r?\n/);
-        stdoutLineBuffer = completeLines.pop() || '';
+/**
+ * Aborts the run registered for `sessionId`.
+ *
+ * Returns at once: the gateway emits the run's terminal complete as soon as
+ * this answers, so nothing here may wait for the agent to stop. The run
+ * itself settles when pi reports `agent_settled`, or is terminated after
+ * `ABORT_SETTLE_GRACE_MS`. Answers true for as long as the run is settling,
+ * so a repeated abort is harmless; false only when no run is registered.
+ *
+ * Queued steering messages are cleared first: an abort on its own stops the
+ * current turn and then carries on with whatever was queued, which is not
+ * what a stop button means. The cleared messages were steered, so no
+ * transcript row ever claimed them.
+ *
+ * Consumer: `piRuntime` (the provider registry) and the runtime tests.
+ */
+export function abortPiSession(sessionId: string): boolean {
+  const state = activeRuns.get(sessionId);
+  if (!state) {
+    return false;
+  }
 
-        completeLines.forEach((line) => {
-          processPiOutputLine(line.trim(), processCtx);
-        });
-      });
+  state.aborted = true;
+  state.turnOpen = false;
+  const client = state.client;
+  if (!client) {
+    // Still resolving the resume model: flagging the state is the whole
+    // contract, since the run path checks the flag before it spawns.
+    return true;
+  }
 
-      piProcess.stderr?.on('data', (data: Buffer) => {
-        const stderrText = stderrDecoder.write(data);
-        if (!stderrText.trim()) {
-          return;
-        }
+  // Fire and forget. The answers come once pi is idle, which may be a while
+  // if a tool is slow to stop; the run does not depend on them. Commands are
+  // handled in the order written, so the queue is cleared before the abort.
+  client.request('clear_queue', {}, ABORT_SETTLE_GRACE_MS * 4).catch(() => {});
+  client.request('abort', {}, ABORT_SETTLE_GRACE_MS * 4).catch(() => {});
+  if (state.abortTimer) {
+    clearTimeout(state.abortTimer);
+  }
+  state.abortTimer = setTimeout(() => client.kill('SIGTERM'), ABORT_SETTLE_GRACE_MS);
+  state.abortTimer.unref?.();
+  return true;
+}
 
-        ws.send(createNormalizedMessage({
-          kind: 'error',
-          content: stderrText,
-          sessionId: capturedSessionId || sessionId || null,
-          provider: 'pi',
-        }));
-      });
+/**
+ * Whether a run is registered for `sessionId`, including one that is still
+ * resolving its model or still settling after an abort.
+ *
+ * Consumer: the runtime tests.
+ */
+export function isPiSessionActive(sessionId: string): boolean {
+  return activeRuns.has(sessionId);
+}
 
-      piProcess.on('close', async (code: number | null) => {
-        const finalSessionId = sessionId || capturedSessionId || processKey;
-        activePiProcesses.delete(finalSessionId);
-        activePiProcesses.delete(processKey);
+/**
+ * Delivers a user message into the session's running turn (pi's `steer`).
+ *
+ * pi reads a steered message at its next tool-call boundary and echoes it on
+ * the run's stream as a user message, which the run turns into a transcript
+ * row under `options.messageId`. Resolves false — and sends nothing — when
+ * no turn can take the message: no run, the prompt not accepted yet, the
+ * turn settled, or the run aborted. The gateway then sends it as an ordinary
+ * new turn, so nothing typed is lost to the race. An extension command is
+ * refused as well: pi's `steer` does not take them, `prompt` does.
+ *
+ * Consumer: `piRuntime` (the provider registry).
+ */
+export async function steerPiSession(sessionId: string, command: string, options: AnyRecord = {}): Promise<boolean> {
+  const state = activeRuns.get(sessionId);
+  const client = state?.client;
+  if (!state || !client || state.aborted || !state.turnOpen) {
+    return false;
+  }
 
-        // 'close' fires after stdio flushed, so this is the moment to release
-        // whatever the decoder still held back before flushing the trailing
-        // (newline-less) line.
-        stdoutLineBuffer += stdoutDecoder.end();
-        if (stdoutLineBuffer.trim()) {
-          processPiOutputLine(stdoutLineBuffer.trim(), processCtx);
-          stdoutLineBuffer = '';
-        }
+  const message = appendFilesInputTag(
+    appendImagesInputTag(typeof command === 'string' ? command.trim() : '', options.images),
+    options.files,
+  ).trim();
+  if (!message || message.startsWith('/')) {
+    return false;
+  }
 
-        // pi reports cumulative usage on every event; the last one seen is
-        // the run's final accounting.
-        const tokenBudget = readPiTokenBudget(lastUsage);
-        if (tokenBudget) {
-          ws.send(createNormalizedMessage({
-            kind: 'status',
-            text: 'token_budget',
-            tokenBudget,
-            sessionId: finalSessionId,
-            provider: 'pi',
-          }));
-        }
-
-        // Terminal complete — skipped for aborted runs (abort-session
-        // already sent the aborted complete on this run's behalf).
-        if (!completeSent && !piProcess?.aborted) {
-          completeSent = true;
-          ws.send(createCompleteMessage({
-            provider: 'pi',
-            sessionId: finalSessionId,
-            actualSessionId: capturedSessionId || null,
-            exitCode: code,
-          }));
-        }
-
-        if (code === 0) {
-          notifyTerminalState({ code });
-          resolve();
-          return;
-        }
-
-        if (code === 127 || code === null) {
-          const installed = await context.isProviderInstalled();
-          if (!installed) {
-            ws.send(createNormalizedMessage({
-              kind: 'error',
-              content: 'Pi CLI is not installed. Install it from https://pi.dev/',
-              sessionId: finalSessionId,
-              provider: 'pi',
-            }));
-          }
-        }
-
-        notifyTerminalState({ code });
-        reject(new Error(code === null ? 'pi process was terminated' : `pi exited with code ${code}`));
-      });
-
-      piProcess.on('error', async (error: NodeJS.ErrnoException) => {
-        const finalSessionId = sessionId || capturedSessionId || processKey;
-        activePiProcesses.delete(finalSessionId);
-        activePiProcesses.delete(processKey);
-
-        const installed = await context.isProviderInstalled();
-        const notInstalled = error.code === 'ENOENT' && !installed;
-        const errorContent = !installed
-          ? 'Pi CLI is not installed. Install it from https://pi.dev/'
-          : error.message;
-
-        ws.send(createNormalizedMessage({
-          kind: 'error',
-          content: errorContent,
-          sessionId: finalSessionId,
-          provider: 'pi',
-        }));
-        if (!completeSent && !piProcess?.aborted) {
-          completeSent = true;
-          ws.send(createCompleteMessage({ provider: 'pi', sessionId: finalSessionId, exitCode: 1 }));
-        }
-        notifyTerminalState({ error: error.message });
-        if (notInstalled) {
-          reject(new AppError('Pi CLI is not installed. Install it from https://pi.dev/', {
-            code: 'PROVIDER_NOT_INSTALLED',
-          }));
-          return;
-        }
-        reject(error);
-      });
-    }).catch((error: unknown) => {
-      // Model resolution failed before any child existed: drop the pending
-      // entry unless a real process (or an abort) already replaced it.
-      if (activePiProcesses.get(processKey) === pendingEntry) {
-        activePiProcesses.delete(processKey);
-      }
-      reject(error);
-    });
-  });
+  const messageId = typeof options.messageId === 'string' && options.messageId ? options.messageId : randomUUID();
+  try {
+    await client.request('steer', { message });
+  } catch {
+    // Refused, timed out, or the child left between the check and the
+    // answer: whatever the turn's state now, it cannot take the message.
+    return false;
+  }
+  // `queued` and `handled` both mean pi took the message; only a `handled`
+  // one (consumed by an extension's input handler) is never echoed.
+  state.steeredMessageIds.push(messageId);
+  return true;
 }
 
 /**
@@ -558,7 +806,7 @@ export function buildPiSideQuestionArgs({
  * yet, the same fallback Claude's fork path takes).
  *
  * Deliberately shares nothing with a main run's machinery: no ws writer, no
- * `activePiProcesses` entry (its keys are main-run session ids), no run
+ * entry in the main run table (its keys are main-run session ids), no run
  * lifecycle notifications — the side-questions service owns the events. A
  * dismiss kills the child through `request.signal`; the service races that
  * abort on its side, so the outcome resolved here after a kill is discarded.
@@ -694,39 +942,16 @@ async function askPiSideQuestion(
   });
 }
 
-function abortPiSession(sessionId: string): boolean {
-  const process = activePiProcesses.get(sessionId);
-  if (!process) {
-    return false;
-  }
-
-  // The abort handler sends the terminal complete (aborted: true); flag the
-  // process so its close handler does not emit a second one. A pending entry
-  // has no child to signal — flagging it is the whole contract, since the
-  // spawn path checks the flag once model resolution settles.
-  process.aborted = true;
-  process.kill?.('SIGTERM');
-  activePiProcesses.delete(sessionId);
-  return true;
-}
-
-function isPiSessionActive(sessionId: string): boolean {
-  return activePiProcesses.has(sessionId);
-}
-
-function getActivePiSessions(): string[] {
-  return Array.from(activePiProcesses.keys());
-}
-
+/**
+ * Live execution facet of the pi provider: starts a `pi --mode rpc` child per
+ * run, stops it through the protocol, and steers messages into a running
+ * turn through the same channel. Side questions stay one-shot forks.
+ *
+ * Consumer: `pi.provider.ts`, which registers it on the provider registry.
+ */
 export const piRuntime = {
-  run: spawnPi,
+  run: runPiSession,
   abort: abortPiSession,
+  steer: steerPiSession,
   askSideQuestion: askPiSideQuestion,
-};
-
-export {
-  spawnPi,
-  abortPiSession,
-  isPiSessionActive,
-  getActivePiSessions,
 };
