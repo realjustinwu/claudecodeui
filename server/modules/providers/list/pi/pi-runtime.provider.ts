@@ -2,7 +2,7 @@ import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 
-import type { AnyRecord } from '@/shared/types.js';
+import type { AnyRecord, ProviderPermissionDecision } from '@/shared/types.js';
 import crossSpawn from 'cross-spawn';
 
 import {
@@ -11,7 +11,12 @@ import {
   parseFilesInputTag,
   parseImagesInputTag,
 } from '@/shared/image-attachments.js';
-import { notifyRunFailed, notifyRunStopped } from '@/modules/notifications/index.js';
+import {
+  createNotificationEvent,
+  notifyRunFailed,
+  notifyRunStopped,
+  notifyUserIfEnabled,
+} from '@/modules/notifications/index.js';
 import { PiRpcClient } from '@/modules/providers/list/pi/pi-rpc.client.js';
 import type { PiRpcExit, PiRpcRecord } from '@/modules/providers/list/pi/pi-rpc.client.js';
 import type {
@@ -34,6 +39,27 @@ import {
 // child_process.spawn everywhere else. Main runs go through `PiRpcClient`;
 // this spawn is what a side question's one-shot fork still uses.
 const spawnFunction = crossSpawn;
+
+// The orchestrator is JavaScript; the cast keeps its event builder typed here.
+const notificationEvent = createNotificationEvent as unknown as (event: AnyRecord) => unknown;
+
+/**
+ * The name a pi extension's question to the user travels under on the
+ * permission channel. It is not a tool: the name routes the request to the
+ * client's PiExtensionDialog panel and keys it in the pending list, so a page
+ * refresh replays it like any other prompt. The client keeps its own copy of
+ * this string in `src/shared/constants.ts`.
+ */
+const PI_DIALOG_TOOL_NAME = 'PiExtensionDialog';
+
+/**
+ * How long before a dialog's own timeout its prompt is retracted here. pi
+ * resolves the dialog itself at the timeout — a dismissal, the same answer
+ * this side would give — and says nothing about it on the stream, so the
+ * retraction is timed from here, slightly ahead so it is reported as a
+ * timeout rather than as the run moving on.
+ */
+const DIALOG_TIMEOUT_LEAD_MS = 100;
 
 /** Handle registered in the process table by a side-question fork. */
 type PiProcessHandle = ChildProcess & { sessionId?: string; aborted?: boolean };
@@ -73,6 +99,8 @@ type PiRunOptions = {
   sessionSummary?: string;
   images?: unknown;
   files?: unknown;
+  /** Set by callers with nobody to show a dialog to (the agent API, commit messages). */
+  unattended?: boolean;
 };
 
 /** Cumulative per-run usage counters pi attaches to its streaming events. */
@@ -101,7 +129,42 @@ type PiRunState = {
    * pi reads them. Each user echo after the turn's own prompt is one of them.
    */
   steeredMessageIds: string[];
+  /** The ids of the extension dialogs this run is waiting on an answer for. */
+  pendingDialogs: Set<string>;
 };
+
+/** What a pi extension asked the user, as the client's dialog panel reads it. */
+type PiDialogInput = {
+  method: string;
+  title?: string;
+  message?: string;
+  options?: string[];
+  placeholder?: string;
+  prefill?: string;
+};
+
+/**
+ * One extension dialog waiting for the user's answer. The extension is
+ * blocked until pi gets the response, so every pending dialog is also in
+ * `pendingDialogs`, where the permission gateway finds it by request id and
+ * a reconnecting client finds it by session.
+ */
+type PiPendingDialog = {
+  requestId: string;
+  /** The app session id, which is what a reconnecting client lists pending prompts by. */
+  appSessionId: string | null;
+  input: PiDialogInput;
+  receivedAt: Date;
+  /** Answers pi. Only called once: the dialog is removed before it runs. */
+  respond(response: Record<string, unknown>): void;
+  /** Retracts or resolves the prompt on every attached tab. */
+  notify(kind: 'permission_resolved' | 'permission_cancelled', reason?: string): void;
+  /** Drops the dialog from its run's own set, so the run does not answer for it twice. */
+  forget(): void;
+  timer: NodeJS.Timeout | null;
+};
+
+const pendingDialogs = new Map<string, PiPendingDialog>();
 
 /** What the record handler needs from the run it belongs to. */
 type PiRecordContext = {
@@ -114,6 +177,12 @@ type PiRecordContext = {
   respond(response: Record<string, unknown>): void;
   /** A user message pi has just read into the conversation, after the prompt. */
   onUserEcho(message: Record<string, unknown>): void;
+  /**
+   * Offers an extension dialog to the run. Resolves true when the run took
+   * it — the user will be asked — and false when nobody can answer, in which
+   * case the record handler cancels it.
+   */
+  onDialog(record: PiRpcRecord): boolean;
   markSettled(): void;
 };
 
@@ -229,6 +298,113 @@ function readUserMessageText(message: Record<string, unknown>): string {
 }
 
 /**
+ * Reads a dialog request into what the client's panel draws from. Only the
+ * fields the request carried are kept, so the prompt on the wire says what
+ * the extension asked and nothing else.
+ */
+function readDialogInput(record: PiRpcRecord): PiDialogInput {
+  const input: PiDialogInput = { method: String(record.method) };
+  for (const field of ['title', 'message', 'placeholder', 'prefill'] as const) {
+    if (typeof record[field] === 'string') {
+      input[field] = record[field];
+    }
+  }
+  if (Array.isArray(record.options)) {
+    input.options = record.options.filter((option): option is string => typeof option === 'string');
+  }
+  return input;
+}
+
+/** The text a selected option or typed answer comes back as, whatever shape the client sent it in. */
+function readDecisionValue(decision: ProviderPermissionDecision): string {
+  const updatedInput = decision.updatedInput;
+  if (typeof updatedInput === 'string') {
+    return updatedInput;
+  }
+  const value = readObjectRecord(updatedInput)?.value;
+  return typeof value === 'string' ? value : '';
+}
+
+/**
+ * Takes a pending dialog out of both tables and stops its timer: the one
+ * place a dialog stops being pending, whichever way it ends.
+ */
+function takePendingDialog(requestId: string): PiPendingDialog | null {
+  const dialog = pendingDialogs.get(requestId);
+  if (!dialog) {
+    return null;
+  }
+  if (dialog.timer) {
+    clearTimeout(dialog.timer);
+    dialog.timer = null;
+  }
+  pendingDialogs.delete(requestId);
+  dialog.forget();
+  return dialog;
+}
+
+/**
+ * Answers a pending extension dialog with the user's decision and resolves
+ * the prompt on every tab. The gateway broadcasts each decision to every
+ * provider, so an id that is not a pending pi dialog is simply not ours.
+ *
+ * `confirm` is answered with the decision's `allow` either way: a declined
+ * confirmation is a real "no", not a dismissal. For the other methods a
+ * decline dismisses the dialog — the extension then gets `undefined` — and an
+ * approval carries the chosen option or typed text as `value`.
+ *
+ * Consumer: `piRuntime.permissions` (the provider registry).
+ */
+function resolvePiDialog(requestId: string, decision: ProviderPermissionDecision): void {
+  const dialog = takePendingDialog(requestId);
+  if (!dialog) {
+    return;
+  }
+
+  const response: Record<string, unknown> = { type: 'extension_ui_response', id: requestId };
+  if (dialog.input.method === 'confirm') {
+    response.confirmed = decision.allow !== false;
+  } else if (decision.allow === false) {
+    response.cancelled = true;
+  } else {
+    response.value = readDecisionValue(decision);
+  }
+  dialog.respond(response);
+  dialog.notify('permission_resolved');
+}
+
+/**
+ * Dismisses a pending dialog pi is never going to get an answer to — its own
+ * timeout passed, the run was aborted, or the run ended — and retracts the
+ * prompt. The extension sees a dismissal and takes its fail-closed path.
+ */
+function cancelPiDialog(requestId: string, reason: 'timeout' | 'aborted' | 'run ended'): void {
+  const dialog = takePendingDialog(requestId);
+  if (!dialog) {
+    return;
+  }
+  dialog.respond({ type: 'extension_ui_response', id: requestId, cancelled: true });
+  dialog.notify('permission_cancelled', reason);
+}
+
+/** The dialogs of `sessionId` still waiting, in the shape a reconnecting client replays. */
+function listPendingPiDialogs(sessionId: string): unknown[] {
+  const pending: unknown[] = [];
+  for (const dialog of pendingDialogs.values()) {
+    if (dialog.appSessionId === sessionId) {
+      pending.push({
+        requestId: dialog.requestId,
+        toolName: PI_DIALOG_TOOL_NAME,
+        input: dialog.input,
+        sessionId,
+        receivedAt: dialog.receivedAt,
+      });
+    }
+  }
+  return pending;
+}
+
+/**
  * Handles one record `pi --mode rpc` wrote to stdout that is not the answer
  * to a command the run is waiting on: a session event, an extension UI
  * request, a late or unmatched response, or a line that is not JSON.
@@ -246,11 +422,12 @@ function readUserMessageText(message: Record<string, unknown>): string {
  *   low-level run: retries, compaction recovery and queued messages can still
  *   follow it.
  * - An extension dialog (`select`/`confirm`/`input`/`editor`) blocks the
- *   agent until it is answered, and nothing in this app can answer it yet, so
- *   it is cancelled at once — the extension gets `undefined`/`false`, its
- *   fail-closed path — and the user is told why. Without this a run that
- *   reaches such a dialog would hang until aborted. Fire-and-forget UI
- *   records (`notify`, `setWidget`, ...) need no answer and are ignored.
+ *   agent until it is answered. It is offered to the run (`onDialog`), which
+ *   turns it into a permission request the user answers. A run with nobody to
+ *   ask declines it: the extension gets `undefined`/`false`, its fail-closed
+ *   path, and the user is told why. Without either, a run that reached such a
+ *   dialog would hang until aborted. Fire-and-forget UI records (`notify`,
+ *   `setStatus`, `setWidget`, ...) need no answer and are ignored.
  * - A `response` nobody awaits is either pi rejecting a malformed command or
  *   a late answer to a request that already timed out; only the rejection is
  *   worth a row.
@@ -283,11 +460,14 @@ export function handlePiRecord(record: PiRpcRecord, ctx: PiRecordContext): void 
     if (!DIALOG_METHODS.has(method) || typeof record.id !== 'string') {
       return;
     }
+    if (ctx.onDialog(record)) {
+      return;
+    }
     ctx.respond({ type: 'extension_ui_response', id: record.id, cancelled: true });
     const title = typeof record.title === 'string' ? `: "${record.title}"` : '';
     ctx.ws.send(createNormalizedMessage({
       kind: 'error',
-      content: `A pi extension asked for input (${method}${title}). The request was cancelled: interactive extension dialogs are not supported here yet.`,
+      content: `A pi extension asked for input (${method}${title}). Nobody can answer here, so the request was declined.`,
       sessionId,
       provider: 'pi',
     }));
@@ -373,6 +553,7 @@ async function runPiSession(
     abortTimer: null,
     turnOpen: false,
     steeredMessageIds: [],
+    pendingDialogs: new Set(),
   };
   let resolveSettled!: () => void;
   const settled = new Promise<void>((resolve) => {
@@ -480,6 +661,73 @@ async function runPiSession(
     }));
   };
 
+  /**
+   * An extension dialog, offered to the user. It travels as a permission
+   * request under `PI_DIALOG_TOOL_NAME`: the one channel that reaches every
+   * attached tab, survives a refresh and raises a notification. The answer
+   * comes back through `resolvePiDialog`. A run with nobody to ask declines
+   * at once rather than block on an answer that cannot come.
+   */
+  const onDialog = (record: PiRpcRecord): boolean => {
+    if (options.unattended) {
+      return false;
+    }
+
+    const requestId = record.id as string;
+    const input = readDialogInput(record);
+    const dialog: PiPendingDialog = {
+      requestId,
+      appSessionId: sessionId ?? null,
+      input,
+      receivedAt: new Date(),
+      respond: (response) => {
+        state.client?.respond(response);
+      },
+      notify: (kind, reason) => {
+        ws.send(createNormalizedMessage({
+          kind,
+          requestId,
+          ...(reason ? { reason } : {}),
+          sessionId: contentSessionId(),
+          provider: 'pi',
+        }));
+      },
+      forget: () => {
+        state.pendingDialogs.delete(requestId);
+      },
+      timer: null,
+    };
+    pendingDialogs.set(requestId, dialog);
+    state.pendingDialogs.add(requestId);
+    ws.send(createNormalizedMessage({
+      kind: 'permission_request',
+      requestId,
+      toolName: PI_DIALOG_TOOL_NAME,
+      input,
+      sessionId: contentSessionId(),
+      provider: 'pi',
+    }));
+    notifyUserIfEnabled({
+      userId: ws?.userId || null,
+      event: notificationEvent({
+        provider: 'pi',
+        sessionId: sessionId || capturedSessionId || null,
+        kind: 'action_required',
+        code: 'agent.notification',
+        meta: { message: input.title || input.message || 'A pi extension needs your answer', sessionName: sessionSummary },
+        severity: 'warning',
+        requiresUserAction: true,
+        dedupeKey: `pi:dialog:${sessionId || capturedSessionId || 'none'}:${requestId}`,
+      }),
+    });
+
+    if (typeof record.timeout === 'number' && record.timeout > 0) {
+      dialog.timer = setTimeout(() => cancelPiDialog(requestId, 'timeout'), Math.max(record.timeout - DIALOG_TIMEOUT_LEAD_MS, 0));
+      dialog.timer.unref?.();
+    }
+    return true;
+  };
+
   // Registered before the resume model resolves so abort and steer can find
   // the run in that window and answer for it (see PiRunState).
   activeRuns.set(runKey, state);
@@ -533,6 +781,7 @@ async function runPiSession(
       normalizeMessage: (raw, normalizedSessionId) => context.normalizeMessage(raw, normalizedSessionId),
       respond: (response) => client.respond(response),
       onUserEcho,
+      onDialog,
       markSettled: () => {
         sawAgentSettled = true;
         // No turn can take a steer any more: one accepted now would sit in
@@ -645,6 +894,11 @@ async function runPiSession(
     if (state.abortTimer) {
       clearTimeout(state.abortTimer);
     }
+    // An extension that is still waiting is let go before the child shuts
+    // down, and every tab stops showing a prompt nobody can answer any more.
+    for (const requestId of [...state.pendingDialogs]) {
+      cancelPiDialog(requestId, state.aborted ? 'aborted' : 'run ended');
+    }
     const client = state.client;
     if (client) {
       // Bounded by the client: stdin EOF, then SIGTERM, then SIGKILL. Awaiting
@@ -691,6 +945,12 @@ export function abortPiSession(sessionId: string): boolean {
     // Still resolving the resume model: flagging the state is the whole
     // contract, since the run path checks the flag before it spawns.
     return true;
+  }
+
+  // A dialog the extension is blocked on is dismissed first, so the turn it
+  // holds up can wind down with the rest.
+  for (const requestId of [...state.pendingDialogs]) {
+    cancelPiDialog(requestId, 'aborted');
   }
 
   // Fire and forget. The answers come once pi is idle, which may be a while
@@ -963,4 +1223,8 @@ export const piRuntime = {
   abort: abortPiSession,
   steer: steerPiSession,
   askSideQuestion: askPiSideQuestion,
+  permissions: {
+    resolve: resolvePiDialog,
+    listPending: listPendingPiDialogs,
+  },
 };

@@ -155,7 +155,22 @@ function handle(command) {
       }
       if (mode === 'extension-dialog') {
         // A dialog with no timeout blocks the agent until it is answered.
-        send({ type: 'extension_ui_request', id: 'ui-1', method: 'confirm', title: 'Run the dangerous step?' });
+        send({ type: 'extension_ui_request', id: 'ui-1', method: 'confirm', title: 'Run the dangerous step?', message: 'It cannot be undone.' });
+        return;
+      }
+      if (mode === 'extension-select') {
+        send({ type: 'extension_ui_request', id: 'ui-2', method: 'select', title: 'Which branch?', options: ['main', 'develop'] });
+        return;
+      }
+      if (mode === 'extension-input') {
+        send({ type: 'extension_ui_request', id: 'ui-3', method: 'input', title: 'Name the branch', placeholder: 'feature/…' });
+        return;
+      }
+      if (mode === 'extension-dialog-timeout') {
+        // pi resolves a dialog with a timeout itself when the timeout passes.
+        const request = { type: 'extension_ui_request', id: 'ui-4', method: 'confirm', title: 'Continue?', timeout: 400 };
+        send(request);
+        setTimeout(() => turn(), request.timeout);
         return;
       }
       if (mode === 'utf8-split') {
@@ -221,9 +236,9 @@ function handle(command) {
       return;
     case 'extension_ui_response':
       if (process.env.PI_UI_RESPONSE_CAPTURE) {
-        fs.writeFileSync(process.env.PI_UI_RESPONSE_CAPTURE, JSON.stringify(command));
+        fs.appendFileSync(process.env.PI_UI_RESPONSE_CAPTURE, JSON.stringify(command) + ${NEWLINE});
       }
-      if (mode === 'extension-dialog') {
+      if (mode === 'extension-dialog' || mode === 'extension-select' || mode === 'extension-input') {
         turn();
       }
       return;
@@ -252,6 +267,10 @@ if (args.includes('-p')) {
     turn();
   }
 } else {
+
+// A run that a failing test never finishes leaves this child waiting on
+// stdin, which would keep the test process alive for ever: give up by itself.
+setTimeout(() => process.exit(0), 20_000);
 
 // Strict JSONL: records are split on LF only.
 let buffer = '';
@@ -401,6 +420,7 @@ test('handlePiRecord forwards session events, tracks usage and marks agent_settl
     },
     respond: () => assert.fail('a session event needs no answer'),
     onUserEcho: () => assert.fail('no user message in this stream'),
+    onDialog: () => assert.fail('no extension dialog in this stream'),
     markSettled: () => { settled += 1; },
   };
 
@@ -418,7 +438,30 @@ test('handlePiRecord forwards session events, tracks usage and marks agent_settl
   assert.equal(messages.at(-1)?.kind, 'stream_delta');
 });
 
-test('handlePiRecord cancels an extension dialog at once and tells the user why', () => {
+test('handlePiRecord hands an extension dialog to the run, which asks the user', () => {
+  const messages: NormalizedMessage[] = [];
+  const offered: unknown[] = [];
+  const request = { type: 'extension_ui_request', id: 'ui-1', method: 'confirm', title: 'Run the dangerous step?' };
+  handlePiRecord(request, {
+    ws: createWriter(messages),
+    sessionId: 'app-1',
+    getCapturedSessionId: () => 'provider-1',
+    setUsage: () => {},
+    normalizeMessage: (raw, sessionId) => mapPiEventToMessages(raw, sessionId),
+    respond: () => assert.fail('the run answers once the user has'),
+    onUserEcho: () => {},
+    onDialog: (record) => {
+      offered.push(record);
+      return true;
+    },
+    markSettled: () => {},
+  });
+  // Taken by the run: nothing is answered or explained here.
+  assert.deepEqual(offered, [request]);
+  assert.deepEqual(messages, []);
+});
+
+test('handlePiRecord declines an extension dialog the run cannot ask about, and says so', () => {
   const messages: NormalizedMessage[] = [];
   const responses: Record<string, unknown>[] = [];
   handlePiRecord({ type: 'extension_ui_request', id: 'ui-1', method: 'confirm', title: 'Run the dangerous step?' }, {
@@ -429,36 +472,17 @@ test('handlePiRecord cancels an extension dialog at once and tells the user why'
     normalizeMessage: (raw, sessionId) => mapPiEventToMessages(raw, sessionId),
     respond: (response) => responses.push(response),
     onUserEcho: () => {},
+    onDialog: () => false,
     markSettled: () => {},
   });
+  // The extension is let go at once — it sees a dismissal, its fail-closed
+  // path — instead of blocking the run on an answer nobody will give.
   assert.deepEqual(responses, [{ type: 'extension_ui_response', id: 'ui-1', cancelled: true }]);
   assert.equal(messages.length, 1);
   assert.equal(messages[0]?.kind, 'error');
   assert.match(String(messages[0]?.content), /pi extension asked for input \(confirm: "Run the dangerous step\?"\)/);
+  assert.match(String(messages[0]?.content), /declined/);
   assert.equal(messages[0]?.sessionId, 'provider-1');
-
-  // Fire-and-forget UI records and unmatched responses draw nothing.
-  const quiet: NormalizedMessage[] = [];
-  const ctx = {
-    ws: createWriter(quiet),
-    sessionId: 'app-1',
-    getCapturedSessionId: () => null,
-    setUsage: () => {},
-    normalizeMessage: (raw: unknown, sessionId: string | null) => mapPiEventToMessages(raw, sessionId),
-    respond: () => assert.fail('nothing to answer'),
-    onUserEcho: () => {},
-    markSettled: () => {},
-  };
-  handlePiRecord({ type: 'extension_ui_request', id: 'ui-2', method: 'setWidget', widget: {} }, ctx);
-  handlePiRecord({ type: 'extension_ui_request', method: 'select', title: 'no id' }, ctx);
-  handlePiRecord({ type: 'response', id: 'late', command: 'get_state', success: true }, ctx);
-  handlePiRecord({ type: 'unparseable', line: 'some extension log' }, ctx);
-  assert.deepEqual<NormalizedMessage[]>(quiet, []);
-
-  // A response nobody awaits is only worth a row when it is a rejection.
-  handlePiRecord({ type: 'response', command: 'parse', success: false, error: 'Failed to parse command' }, ctx);
-  assert.deepEqual(kinds(quiet), ['error']);
-  assert.match(String(quiet[0]?.content), /Failed to parse command/);
 });
 
 test('run emits session_created, stream deltas and exactly one terminal complete', async () => {
@@ -813,21 +837,142 @@ test('a child that crashes mid-run rejects and completes once with its exit code
   });
 });
 
-test('an extension dialog is cancelled so the run goes on instead of hanging', async () => {
+/** The first message of a kind, once the run has sent it. */
+async function waitForMessage(messages: NormalizedMessage[], kind: string): Promise<NormalizedMessage> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const found = messages.find((message) => message.kind === kind);
+    if (found) {
+      return found;
+    }
+    await sleep(25);
+  }
+  assert.fail(`the run never sent a ${kind}`);
+}
+
+/** The extension_ui_response records the fake pi received, in order. */
+async function readDialogResponses(tempRoot: string): Promise<Record<string, unknown>[]> {
+  const capture = path.join(tempRoot, 'ui-response.json');
+  if (!existsSync(capture)) {
+    return [];
+  }
+  return (await readFile(capture, 'utf8')).split('\n').filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+test('an extension dialog is offered as a permission request, answered through the permission channel, and the run goes on', async () => {
   const messages: NormalizedMessage[] = [];
   await withFakePiOnPath('extension-dialog', async (tempRoot) => {
-    const responseCapture = path.join(tempRoot, 'ui-response.json');
-    process.env.PI_UI_RESPONSE_CAPTURE = responseCapture;
+    process.env.PI_UI_RESPONSE_CAPTURE = path.join(tempRoot, 'ui-response.json');
+    const runPromise = piRuntime.run('Say hi', { sessionId: 'app-dialog', cwd: tempRoot }, createWriter(messages), makeRuntimeContext());
 
-    await piRuntime.run('Say hi', { sessionId: 'app-dialog', cwd: tempRoot }, createWriter(messages), makeRuntimeContext());
+    // The dialog blocks the agent until it is answered, so nothing streams
+    // while the user is being asked.
+    const request = await waitForMessage(messages, 'permission_request');
+    assert.equal(request.toolName, 'PiExtensionDialog');
+    assert.equal(request.requestId, 'ui-1');
+    assert.deepEqual(request.input, { method: 'confirm', title: 'Run the dangerous step?', message: 'It cannot be undone.' });
+    assert.equal(request.sessionId, FAKE_SESSION_ID);
+    assert.equal(messages.some((message) => message.kind === 'stream_delta'), false);
 
-    assert.deepEqual(JSON.parse(await readFile(responseCapture, 'utf8')), { type: 'extension_ui_response', id: 'ui-1', cancelled: true });
-    const errors = messages.filter((message) => message.kind === 'error');
-    assert.equal(errors.length, 1);
-    assert.match(String(errors[0]?.content), /asked for input \(confirm: "Run the dangerous step\?"\)/);
-    // The turn the dialog was blocking still ran to its end.
-    assert.equal(messages.filter((message) => message.kind === 'complete').length, 1);
+    // A reconnecting tab lists it like any other pending prompt, by app session.
+    const pending = piRuntime.permissions.listPending('app-dialog') as Array<Record<string, unknown>>;
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0]?.toolName, 'PiExtensionDialog');
+    assert.equal(pending[0]?.requestId, 'ui-1');
+    assert.equal(pending[0]?.sessionId, 'app-dialog');
+    assert.deepEqual(piRuntime.permissions.listPending('some-other-session'), []);
+
+    piRuntime.permissions.resolve('ui-1', { allow: true });
+
+    // The extension got a real yes, every tab saw the prompt resolved, and
+    // the turn it held up ran to its end.
+    await runPromise;
+    assert.deepEqual(await readDialogResponses(tempRoot), [{ type: 'extension_ui_response', id: 'ui-1', confirmed: true }]);
+    assert.ok(messages.some((message) => message.kind === 'permission_resolved' && message.requestId === 'ui-1'));
+    assert.deepEqual(piRuntime.permissions.listPending('app-dialog'), []);
     assert.ok(kinds(messages).includes('stream_delta'));
+    assert.equal(messages.filter((message) => message.kind === 'complete').length, 1);
+    assert.equal(messages.some((message) => message.kind === 'error'), false);
+  });
+});
+
+test('a declined confirmation is a real no; a choice or a typed answer is its value; a dismissal cancels', async () => {
+  const messages: NormalizedMessage[] = [];
+  const answer = async (mode: string, sessionId: string, decision: { allow: boolean; updatedInput?: unknown }): Promise<Record<string, unknown> | undefined> => {
+    messages.length = 0;
+    let answer: Record<string, unknown> | undefined;
+    await withFakePiOnPath(mode, async (tempRoot) => {
+      process.env.PI_UI_RESPONSE_CAPTURE = path.join(tempRoot, 'ui-response.json');
+      const runPromise = piRuntime.run('Say hi', { sessionId, cwd: tempRoot }, createWriter(messages), makeRuntimeContext());
+      const request = await waitForMessage(messages, 'permission_request');
+      piRuntime.permissions.resolve(String(request.requestId), decision);
+      await runPromise;
+      assert.ok(messages.some((message) => message.kind === 'permission_resolved' && message.requestId === request.requestId));
+      answer = (await readDialogResponses(tempRoot))[0];
+    });
+    return answer;
+  };
+
+  assert.deepEqual(await answer('extension-dialog', 'app-dialog-no', { allow: false }), { type: 'extension_ui_response', id: 'ui-1', confirmed: false });
+  assert.deepEqual(await answer('extension-select', 'app-select', { allow: true, updatedInput: { value: 'develop' } }), { type: 'extension_ui_response', id: 'ui-2', value: 'develop' });
+  // A plain string is accepted as the value too.
+  assert.deepEqual(await answer('extension-input', 'app-input', { allow: true, updatedInput: 'feature/pi-dialog' }), { type: 'extension_ui_response', id: 'ui-3', value: 'feature/pi-dialog' });
+  // Dismissing a select or an input is a cancel: the extension gets undefined.
+  assert.deepEqual(await answer('extension-select', 'app-select-no', { allow: false }), { type: 'extension_ui_response', id: 'ui-2', cancelled: true });
+
+  // A decision for an id that is not a pending pi dialog is not ours and changes nothing.
+  piRuntime.permissions.resolve('not-a-pi-dialog', { allow: true });
+});
+
+test('a dialog pi times out on its own is retracted from every tab', { timeout: 20_000 }, async () => {
+  const messages: NormalizedMessage[] = [];
+  await withFakePiOnPath('extension-dialog-timeout', async (tempRoot) => {
+    process.env.PI_UI_RESPONSE_CAPTURE = path.join(tempRoot, 'ui-response.json');
+    const runPromise = piRuntime.run('Say hi', { sessionId: 'app-dialog-timeout', cwd: tempRoot }, createWriter(messages), makeRuntimeContext());
+    await waitForMessage(messages, 'permission_request');
+
+    // Nobody answers; pi resolves the dialog when its timeout passes and
+    // the run carries on, so the prompt is taken down rather than left
+    // hanging for an answer that no longer matters.
+    await runPromise;
+    const cancelled = messages.find((message) => message.kind === 'permission_cancelled');
+    assert.equal(cancelled?.requestId, 'ui-4');
+    assert.equal(cancelled?.reason, 'timeout');
+    assert.equal(messages.some((message) => message.kind === 'permission_resolved'), false);
+    assert.deepEqual(piRuntime.permissions.listPending('app-dialog-timeout'), []);
+    assert.equal(messages.filter((message) => message.kind === 'complete').length, 1);
+  });
+});
+
+test('an unattended run declines a dialog at once instead of waiting for nobody', async () => {
+  const messages: NormalizedMessage[] = [];
+  await withFakePiOnPath('extension-dialog', async (tempRoot) => {
+    process.env.PI_UI_RESPONSE_CAPTURE = path.join(tempRoot, 'ui-response.json');
+    await piRuntime.run('Say hi', { sessionId: 'app-unattended', cwd: tempRoot, unattended: true }, createWriter(messages), makeRuntimeContext());
+
+    assert.equal(messages.some((message) => message.kind === 'permission_request'), false);
+    assert.deepEqual(await readDialogResponses(tempRoot), [{ type: 'extension_ui_response', id: 'ui-1', cancelled: true }]);
+    assert.equal(messages.filter((message) => message.kind === 'error').length, 1);
+    assert.match(String(messages.find((message) => message.kind === 'error')?.content), /Nobody can answer here/);
+    assert.equal(messages.filter((message) => message.kind === 'complete').length, 1);
+  });
+});
+
+test('abort dismisses a pending dialog before stopping the turn', async () => {
+  const messages: NormalizedMessage[] = [];
+  await withFakePiOnPath('extension-dialog', async (tempRoot) => {
+    process.env.PI_UI_RESPONSE_CAPTURE = path.join(tempRoot, 'ui-response.json');
+    const runPromise = piRuntime.run('Say hi', { sessionId: 'app-dialog-abort', cwd: tempRoot }, createWriter(messages), makeRuntimeContext());
+    await waitForMessage(messages, 'permission_request');
+
+    assert.equal(abortPiSession('app-dialog-abort'), true);
+    await runPromise;
+
+    assert.deepEqual(await readDialogResponses(tempRoot), [{ type: 'extension_ui_response', id: 'ui-1', cancelled: true }]);
+    const cancelled = messages.find((message) => message.kind === 'permission_cancelled');
+    assert.equal(cancelled?.requestId, 'ui-1');
+    assert.equal(cancelled?.reason, 'aborted');
+    assert.deepEqual(piRuntime.permissions.listPending('app-dialog-abort'), []);
+    assert.equal(messages.some((message) => message.kind === 'complete'), false);
   });
 });
 

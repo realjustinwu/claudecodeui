@@ -153,6 +153,14 @@ export const MCP_GLOBAL_SUPPORTED_TRANSPORTS: McpTransport[] = ['stdio', 'http']
  */
 export const MCP_ELICITATION_TOOL_NAME = 'McpElicitation';
 
+/**
+ * Tool name the pi runtime gives a pi extension's question to the user (a confirm, select,
+ * input or editor dialog) when it forwards it as a permission request. The permission banner
+ * draws it with the pi extension dialog panel; its answer travels back as a permission decision.
+ * The server keeps its own copy of this string in the pi runtime.
+ */
+export const PI_EXTENSION_DIALOG_TOOL_NAME = 'PiExtensionDialog';
+
 /** Whether a provider honours an MCP server's working-directory setting; the form hides the field when it does not. */
 export const MCP_SUPPORTS_WORKING_DIRECTORY: Record<McpProvider, boolean> = {
   claude: false,

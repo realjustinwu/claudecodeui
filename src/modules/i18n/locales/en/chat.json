@@ -95,6 +95,14 @@
     "alwaysAllow": "Always allow",
     "alwaysAllowCovers": "Always allow covers"
   },
+  "piDialog": {
+    "needsAnswer": "{{agent}} needs your answer",
+    "untitled": "A question from a pi extension",
+    "confirm": "Confirm",
+    "submit": "Submit",
+    "cancel": "Cancel",
+    "pick": "Pick an option"
+  },
   "mcpElicitation": {
     "asks": "{{server}} asks for your input",
     "submit": "Submit",

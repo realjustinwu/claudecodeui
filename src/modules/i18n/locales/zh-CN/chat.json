@@ -81,6 +81,14 @@
     "alwaysAllow": "始终允许",
     "alwaysAllowCovers": "“始终允许”适用于"
   },
+  "piDialog": {
+    "needsAnswer": "{{agent}} 需要你的回答",
+    "untitled": "pi 扩展的问题",
+    "confirm": "确认",
+    "submit": "提交",
+    "cancel": "取消",
+    "pick": "选择一项"
+  },
   "permissions": {
     "grant": "授予 {{tool}} 权限",
     "added": "权限已添加",

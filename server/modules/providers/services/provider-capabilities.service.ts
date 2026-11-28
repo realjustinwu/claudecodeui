@@ -156,7 +156,10 @@ const PROVIDER_CAPABILITIES: Record<LLMProvider, ProviderCapabilities> = {
     supportsImages: true,
     supportsFiles: false,
     supportsAbort: true,
-    supportsPermissionRequests: false,
+    // Not a tool approval: a pi extension's question to the user (confirm,
+    // select, input, editor) arrives on the permission channel and is
+    // answered through it.
+    supportsPermissionRequests: true,
     supportsTokenUsage: false,
     supportsEffort: false,
     // The pi runtime accepts no reasoning-effort control, so custom models
