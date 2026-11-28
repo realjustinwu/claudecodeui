@@ -46,6 +46,15 @@ type PiProcessHandle = ChildProcess & { sessionId?: string; aborted?: boolean };
  */
 const ABORT_SETTLE_GRACE_MS = 8_000;
 
+/**
+ * How long the run's first command gets to answer. It is the one gated by
+ * pi's startup, which installs the packages a settings file names before it
+ * reads stdin — a first start after adding one can take well over half a
+ * minute on a slow network, and failing the run there would only make the
+ * user try again. Every command after it is answered in milliseconds.
+ */
+const STARTUP_TIMEOUT_MS = 120_000;
+
 /** The extension UI methods that block the agent until a response arrives. */
 const DIALOG_METHODS = new Set(['select', 'confirm', 'input', 'editor']);
 
@@ -545,7 +554,7 @@ async function runPiSession(
     // session as much as a fresh one: pi mints the id when it opens the
     // session, not when the first message is written. RPC mode has no
     // session header to read it from.
-    const sessionState = await client.request('get_state');
+    const sessionState = await client.request('get_state', {}, STARTUP_TIMEOUT_MS);
     if (sessionState && typeof sessionState === 'object' && 'sessionId' in sessionState && typeof sessionState.sessionId === 'string' && sessionState.sessionId) {
       registerSession(sessionState.sessionId);
     }

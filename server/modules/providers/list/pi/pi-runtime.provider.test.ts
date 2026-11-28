@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
+import { PiRpcClient } from '@/modules/providers/list/pi/pi-rpc.client.js';
 import type { NormalizedMessage, ProviderRuntimeContext, ProviderRuntimeWriter } from '@/shared/types.js';
 import { AppError } from '@/shared/utils.js';
 
@@ -114,6 +115,10 @@ if (mode === 'exit-early') {
 }
 
 function handle(command) {
+  if (mode === 'silent') {
+    // Reads commands and never answers: alive until stdin EOF.
+    return;
+  }
   note(command.type + (command.type === 'extension_ui_response' ? ' ' + JSON.stringify(command) : ''));
   switch (command.type) {
     case 'get_state':
@@ -1055,3 +1060,21 @@ test('abort clears queued steering messages before it stops the turn', async () 
     assert.ok(log.indexOf('clear_queue') !== -1 && log.indexOf('clear_queue') < log.indexOf('abort'), log);
   });
 });
+
+test('a command pi never answers times out instead of hanging, and the child still shuts down orderly', async () => {
+  await withFakePiOnPath('silent', async (tempRoot) => {
+    const client = new PiRpcClient(buildPiArgs({}), { cwd: tempRoot, env: process.env });
+    await assert.rejects(
+      client.request('get_state', {}, 200),
+      (error) => {
+        assert.ok(error instanceof AppError);
+        assert.equal(error.code, 'PI_RPC_TIMEOUT');
+        assert.match(error.message, /did not answer "get_state" within 200ms/);
+        return true;
+      },
+    );
+    // The timeout is the request's, not the process's: stdin EOF still ends it.
+    assert.deepEqual(await client.end(), { code: 0, signal: null });
+  });
+});
+
